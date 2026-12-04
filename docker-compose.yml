@@ -49,6 +49,29 @@ services:
       - default
 
     # ---------------------------------------------------------------------
+    # THE BRIDGE SUBNET IS PINNED ON PURPOSE - see the `networks:` block
+    # at the bottom of this file.
+    #
+    # A container on THIS NODE that reaches the proxy through the node's
+    # own published port hairpins, and nginx records the client as the
+    # gateway of the bridge the PROXY container sits on. That address is
+    # NOT a constant - Docker assigns user-defined networks out of a
+    # pool, so it changes when this stack is recreated and other
+    # networks have been created or removed around it.
+    #
+    # The "Private Site Access" access list (id 1, shared by ~79
+    # vhosts) must ALLOW that address, or every proxied request from a
+    # same-node container is denied with 403. On 2026-12-03 that
+    # happened: NPM had been migrated from a bare `docker run` (docker0
+    # gateway 172.17.0.1) to this compose stack (gateway 172.18.1.1),
+    # the allow list kept the old address, and 27 of the 37 Glance
+    # dashboard monitor tiles failed at once.
+    #
+    # Pinning the subnet makes the gateway address deterministic, so
+    # that class of silent breakage cannot recur.
+    # ---------------------------------------------------------------------
+
+    # ---------------------------------------------------------------------
     # THE CRITICAL PART: the Route53 certbot plugin.
     #
     # Nginx Proxy Manager does NOT bundle any certbot DNS plugins in its
@@ -116,3 +139,41 @@ volumes:
   local-npm-letsencrypt:
     name: local-npm-letsencrypt
     external: true
+
+networks:
+  # PINNED SUBNET - do not remove this ipam block.
+  #
+  # Docker assigns user-defined bridge networks out of a default pool
+  # (172.18.0.0/16 on this host), handing out the next free /24 in
+  # whatever order networks happen to be created. That makes this
+  # network's gateway address an ACCIDENT of creation history, and it
+  # changes whenever this stack is recreated.
+  #
+  # The gateway address matters because a container on this node that
+  # reaches the proxy via the node's own published port hairpins, and
+  # nginx then records the client as this bridge's gateway. The
+  # "Private Site Access" access list (id 1, shared by ~79 vhosts) has
+  # to allow that address or every such request is denied with 403.
+  #
+  # On 2026-12-03 the allow list held the docker0 gateway (172.17.0.1)
+  # from when NPM ran as a bare `docker run`, while the migrated compose
+  # stack sat on 172.18.1.1. The mismatch broke 27 of the 37 Glance
+  # dashboard monitor tiles at once - see the fleet-dashboard-monitoring
+  # skill.
+  #
+  # Pinning the subnet makes the gateway deterministic at 172.18.1.1,
+  # which is the address the access list already permits. Adding the
+  # ipam block causes Docker to recreate this network on the next
+  # deploy, but it comes back with the SAME subnet and gateway, so the
+  # address does not change and the access list stays valid.
+  #
+  # If this subnet ever has to change, the access list must be updated
+  # in the same change:
+  #   PUT /api/nginx/access-lists/1  (directive: allow on every client)
+  # and the audit helper must agree:
+  #   npm_acl_audit.py --host ore-dock-110-1
+  default:
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.18.1.0/24
