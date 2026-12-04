@@ -26,6 +26,50 @@ tag exactly as written and does not re-pull it. The pin names the
 artifact, and `fleet_float_autoupdate.py` advances the pin when upstream
 moves.
 
+## The bridge subnet is pinned - do not remove the `networks:` ipam block
+
+Docker assigns user-defined bridge networks out of a pool, handing out
+the next free /24 in whatever order networks happen to be created. That
+makes this stack's network gateway an accident of creation history, and it
+changes whenever the stack is recreated.
+
+The gateway address is not cosmetic. A container on **this node** that
+reaches the proxy through the node's own published port hairpins, and
+nginx then records the client as the gateway of the bridge the **proxy**
+container sits on. NPM's `Private Site Access` access list (id 1, shared
+by ~79 vhosts) has to allow that address, or every such request is denied
+with 403.
+
+On 2026-12-03 that mismatch broke 27 of the 37 Glance dashboard monitor
+tiles at once. NPM had been migrated from a bare `docker run` (docker0
+gateway `172.17.0.1`) to this compose stack (gateway `172.18.1.1`), and
+the allow list kept only the old address. The proxy kept serving every
+vhost correctly - the only symptom was another application's tiles
+turning red.
+
+Pinning the subnet at `172.18.1.0/24` makes the gateway deterministically
+`172.18.1.1`, the address the allow list already permits.
+
+**Adding the ipam block makes Docker recreate the network on the next
+deploy. That is expected, not a fault.** It comes back with the SAME
+subnet and gateway, so the access list stays valid across the change.
+Verified 2026-12-03: network recreated at 22:12:16, gateway held at
+`172.18.1.1`, `nginx -t` passed, 37/37 dashboard tiles green afterwards.
+
+**Pin the subnet the proxy is ALREADY using.** Pinning a different one
+moves the address and invalidates the allow list in the same deploy. If
+the subnet ever has to change, update the access list in the same change
+(`PUT /api/nginx/access-lists/1`, with `directive: allow` on every
+client) and confirm with the audit helper:
+
+```bash
+npm_acl_audit.py --host ore-dock-110-1
+```
+
+Drift is also watched automatically: `~/.hermes/scripts/npm_acl_watchdog.py`
+runs every 30m as the cron job "NPM ACL / hairpin gateway watchdog" and
+reports only when the live gateway and the allow list disagree.
+
 ## The Route53 plugin - read this before changing the entrypoint
 
 Nginx Proxy Manager does **not** bundle any certbot DNS plugins in its
